@@ -10,7 +10,6 @@ use hardy_bpv7::creation_timestamp::CreationTimestamp;
 use hardy_bpv7::eid::Eid;
 use serde::Deserialize;
 use serde_json::json;
-use time::OffsetDateTime;
 use tracing::{error, info};
 
 use crate::chat_manager::{ChatMessage, ConversationSummary, normalize_chat_target};
@@ -22,6 +21,23 @@ pub struct SendChatMessageRequest {
     pub peer: Option<String>,
     pub content: String,
     pub lifetime: Option<u64>,
+    #[serde(default)]
+    pub hop_limit: Option<u8>,
+    #[serde(default)]
+    pub aprs_path: Option<String>,
+    #[serde(default)]
+    pub spray_quota: Option<u32>,
+    #[serde(default)]
+    pub status_reports: Option<bool>,
+}
+
+/// Optional BPv7 routing and status-report options for outbound chat messages.
+#[derive(Debug, Default)]
+struct ChatRoutingOptions {
+    hop_limit: Option<u8>,
+    aprs_path: Option<String>,
+    spray_quota: Option<u32>,
+    status_reports: bool,
 }
 
 /// Request payload for creating a persistent conversation.
@@ -110,6 +126,7 @@ async fn do_send_chat_message(
     peer: &str,
     content: &str,
     lifetime_override: Option<u64>,
+    routing: ChatRoutingOptions,
 ) -> Response {
     let content = content.trim();
     if content.is_empty() {
@@ -156,11 +173,28 @@ async fn do_send_chat_message(
     let lifetime_secs = lifetime_override.unwrap_or(3600).min(365 * 86_400);
     let lifetime = std::time::Duration::from_secs(lifetime_secs);
 
-    let (bundle, binbundle) = match Builder::new(sender_eid.clone(), recipient_eid.clone())
+    let mut builder = Builder::new(sender_eid.clone(), recipient_eid.clone())
         .with_payload(content.as_bytes().into())
-        .with_lifetime(lifetime)
-        .build(CreationTimestamp::now())
-    {
+        .with_lifetime(lifetime);
+    if routing.status_reports {
+        builder = builder.with_flags(dtnpm_core::mesh_blocks::status_report_flags());
+    }
+    let builder = match dtnpm_core::mesh_blocks::apply_routing_extensions(
+        builder,
+        routing.hop_limit,
+        routing.aprs_path.as_deref(),
+        routing.spray_quota,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let (bundle, binbundle) = match builder.build(CreationTimestamp::now()) {
         Ok(res) => res,
         Err(e) => {
             error!("Failed to build chat bundle: {e}");
@@ -197,39 +231,8 @@ async fn do_send_chat_message(
     let bundle_id = bundle.primary.id.to_key();
     let bundle_bytes = Bytes::from(binbundle_vec);
 
-    let dt = bundle
-        .primary
-        .id
-        .timestamp
-        .as_datetime()
-        .unwrap_or_else(OffsetDateTime::now_utc);
-
-    let created_at = dt
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_else(|_| dt.to_string());
-
-    let timestamp = (dt.unix_timestamp_nanos() / 1_000_000) as i64;
-    let lifetime_secs = bundle.primary.lifetime.as_secs().min(365 * 86_400);
-    let expiry_timestamp = timestamp.saturating_add((lifetime_secs as i64).saturating_mul(1000));
-
-    let mut message = ChatMessage {
-        id: bundle_id.clone(),
-        conversation_peer: target.clone(),
-        sender_eid: sender_str,
-        recipient_eid: target,
-        content: content.to_string(),
-        direction: "outbound".to_string(),
-        status: "queued".to_string(),
-        is_read: true,
-        is_sticky: false,
-        timestamp,
-        expiry_timestamp,
-        created_at,
-        auth_status,
-        delivery_status: None,
-        delivery_reason: None,
-        delivery_updated_at: None,
-    };
+    let mut message = ChatMessage::outbound_from_bundle(&bundle, content.to_string(), auth_status);
+    message.status = "queued".to_string();
 
     info!(
         "Dispatching chat message to {} (id: {}, bytes: {})",
@@ -268,7 +271,13 @@ pub async fn send_chat_message(
     Path(peer): Path<String>,
     Json(payload): Json<SendChatMessageRequest>,
 ) -> impl IntoResponse {
-    do_send_chat_message(state, &peer, &payload.content, payload.lifetime).await
+    let routing = ChatRoutingOptions {
+        hop_limit: payload.hop_limit,
+        aprs_path: payload.aprs_path,
+        spray_quota: payload.spray_quota,
+        status_reports: payload.status_reports.unwrap_or(false),
+    };
+    do_send_chat_message(state, &peer, &payload.content, payload.lifetime, routing).await
 }
 
 /// POST /api/v1/chat/messages - Sends a new chat message using JSON body peer & content.
@@ -277,7 +286,13 @@ pub async fn send_chat_message_body(
     Json(payload): Json<SendChatMessageRequest>,
 ) -> impl IntoResponse {
     let peer = payload.peer.as_deref().unwrap_or("");
-    do_send_chat_message(state, peer, &payload.content, payload.lifetime).await
+    let routing = ChatRoutingOptions {
+        hop_limit: payload.hop_limit,
+        aprs_path: payload.aprs_path,
+        spray_quota: payload.spray_quota,
+        status_reports: payload.status_reports.unwrap_or(false),
+    };
+    do_send_chat_message(state, peer, &payload.content, payload.lifetime, routing).await
 }
 
 /// POST /api/v1/chat/conversations/{peer}/read - Marks inbound messages in a conversation as read.
@@ -326,5 +341,62 @@ pub async fn toggle_chat_sticky(
             Json(json!({ "error": e.to_string() })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dtnpm_web_core::TestServerBuilder;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn test_send_chat_with_routing_options_and_validation() {
+        let srv = TestServerBuilder::new()
+            .node_id("dtn://stata/")
+            .callsign("STATA")
+            .with_module(Arc::new(crate::ChatModule::new()))
+            .build()
+            .await
+            .expect("TestServerBuilder should build with ChatModule");
+
+        // 1. Valid routing options (hop_limit, aprs_path, spray_quota, status_reports)
+        let resp = srv
+            .post_json(
+                "/api/chat/v1/messages",
+                json!({
+                    "peer": "dtn://statb/chat",
+                    "content": "routed chat",
+                    "lifetime": 1800,
+                    "hop_limit": 5,
+                    "aprs_path": "WIDE1-1,WIDE2-1",
+                    "spray_quota": 4,
+                    "status_reports": true
+                }),
+            )
+            .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::CREATED);
+
+        let sent = srv.mock_bpa.sent_bundles();
+        assert_eq!(sent.len(), 1);
+        let parsed = hardy_bpv7::parse::parse(sent[0].raw.clone()).unwrap();
+        let ext = dtnpm_core::mesh_blocks::extract_routing_extensions(&parsed.bundle, &parsed.data);
+        assert_eq!(ext.hop_count.as_ref().map(|h| h.limit), Some(5));
+        assert_eq!(ext.aprs_path_formatted.as_deref(), Some("WIDE1-1,WIDE2-1"));
+        assert_eq!(ext.spray_permit, Some(4));
+        assert!(parsed.bundle.primary.flags.delivery_report_requested);
+
+        // 2. Invalid hop_limit (0) -> 400 Bad Request
+        let bad_resp = srv
+            .post_json(
+                "/api/chat/v1/messages",
+                json!({
+                    "peer": "dtn://statb/chat",
+                    "content": "bad hop limit",
+                    "hop_limit": 0
+                }),
+            )
+            .await;
+        assert_eq!(bad_resp.status(), axum::http::StatusCode::BAD_REQUEST);
     }
 }

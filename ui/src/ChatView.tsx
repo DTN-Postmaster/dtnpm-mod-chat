@@ -97,6 +97,11 @@ export function ChatView({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [inputText, setInputText] = useState('');
   const [lifetime, setLifetime] = useState('3600');
+  const [showRoutingOptions, setShowRoutingOptions] = useState(false);
+  const [hopLimit, setHopLimit] = useState('');
+  const [aprsPath, setAprsPath] = useState('');
+  const [sprayQuota, setSprayQuota] = useState('');
+  const [statusReports, setStatusReports] = useState(false);
   const [loading, setLoading] = useState(false);
   const [sending, setSending] = useState(false);
   const [searchFilter, setSearchFilter] = useState('');
@@ -360,14 +365,53 @@ export function ChatView({
       const lifetimeSecs = parseInt(lifetime, 10);
       const validLifetime = !isNaN(lifetimeSecs) && lifetimeSecs > 0 ? lifetimeSecs : 3600;
 
+      const payload: Record<string, unknown> = {
+        peer: selectedPeer,
+        content,
+        lifetime: validLifetime,
+      };
+      const rawHop = hopLimit.trim();
+      if (rawHop.length > 0) {
+        if (!/^\d+$/.test(rawHop)) {
+          setError('Hop Limit must be an integer between 1 and 255');
+          setSending(false);
+          return;
+        }
+        const parsedHopLimit = Number(rawHop);
+        if (parsedHopLimit < 1 || parsedHopLimit > 255) {
+          setError('Hop Limit must be an integer between 1 and 255');
+          setSending(false);
+          return;
+        }
+        payload.hop_limit = parsedHopLimit;
+      }
+      const trimmedAprs = aprsPath.trim();
+      if (trimmedAprs.length > 0) {
+        payload.aprs_path = trimmedAprs;
+      }
+      const rawSpray = sprayQuota.trim();
+      if (rawSpray.length > 0) {
+        if (!/^\d+$/.test(rawSpray)) {
+          setError('Spray Quota must be a positive integer (>= 1)');
+          setSending(false);
+          return;
+        }
+        const parsedSprayQuota = Number(rawSpray);
+        if (parsedSprayQuota < 1 || parsedSprayQuota > 4294967295) {
+          setError('Spray Quota must be a positive integer (>= 1)');
+          setSending(false);
+          return;
+        }
+        payload.spray_quota = parsedSprayQuota;
+      }
+      if (statusReports) {
+        payload.status_reports = true;
+      }
+
       const res = await fetch('/api/chat/v1/messages', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          peer: selectedPeer,
-          content,
-          lifetime: validLifetime,
-        }),
+        body: JSON.stringify(payload),
       });
 
       if (!res.ok) {
@@ -779,10 +823,111 @@ export function ChatView({
                     </div>
                   </div>
 
-                  <span class="text-[11px] text-slate-400 hidden sm:inline">
-                    Default 1h · Messages expire and auto-purge after this delay
-                  </span>
+                  <div class="flex items-center space-x-2">
+                    {(() => {
+                      const activeRoutingCount =
+                        (hopLimit.trim() ? 1 : 0) +
+                        (aprsPath.trim() ? 1 : 0) +
+                        (sprayQuota.trim() ? 1 : 0) +
+                        (statusReports ? 1 : 0);
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => setShowRoutingOptions((v) => !v)}
+                          aria-expanded={showRoutingOptions}
+                          class={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition flex items-center space-x-1 ${
+                            showRoutingOptions || activeRoutingCount > 0
+                              ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700'
+                              : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          <span>🧭</span>
+                          <span>
+                            {activeRoutingCount > 0
+                              ? `Routing Options (${activeRoutingCount})`
+                              : 'Routing Options'}
+                          </span>
+                        </button>
+                      );
+                    })()}
+                    <span class="text-[11px] text-slate-400 hidden sm:inline">
+                      Default 1h · Messages expire and auto-purge after this delay
+                    </span>
+                  </div>
                 </div>
+
+                {showRoutingOptions && (
+                  <div class="mt-2.5 pt-2.5 border-t border-slate-100 dark:border-slate-700/60 grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs">
+                    <div>
+                      <label class="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                        Hop Limit
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        max="255"
+                        value={hopLimit}
+                        aria-label="Hop Limit"
+                        placeholder="Default"
+                        onInput={(e) => setHopLimit((e.target as HTMLInputElement).value)}
+                        class="w-full px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-200 text-xs font-mono focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                      />
+                    </div>
+                    <div>
+                      <label class="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                        APRS Path
+                      </label>
+                      <input
+                        type="text"
+                        value={aprsPath}
+                        aria-label="APRS Path"
+                        placeholder="e.g. WIDE1-1,WIDE2-1"
+                        onInput={(e) => setAprsPath((e.target as HTMLInputElement).value)}
+                        class="w-full px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-200 text-xs font-mono focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                      />
+                    </div>
+                    <div>
+                      <label class="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                        Spray Quota
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        value={sprayQuota}
+                        aria-label="Spray Quota"
+                        placeholder="None"
+                        onInput={(e) => setSprayQuota((e.target as HTMLInputElement).value)}
+                        class="w-full px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-200 text-xs font-mono focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                      />
+                    </div>
+                    <div class="flex items-end justify-between pb-1">
+                      <label class="flex items-center space-x-1.5 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={statusReports}
+                          aria-label="Request Delivery Receipt"
+                          onChange={(e) => setStatusReports((e.target as HTMLInputElement).checked)}
+                          class="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                        />
+                        <span>Delivery Receipt</span>
+                      </label>
+                      {(hopLimit.trim() || aprsPath.trim() || sprayQuota.trim() || statusReports) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setHopLimit('');
+                            setAprsPath('');
+                            setSprayQuota('');
+                            setStatusReports(false);
+                          }}
+                          class="text-[11px] text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 underline"
+                        >
+                          Reset
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
             </>
           ) : (
