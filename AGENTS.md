@@ -32,9 +32,10 @@ Provide the complete fullstack DTN instant messaging application module (`WebMod
   - The Markdown parser uses random cryptographic nonces (`crypto.getRandomValues`) for escaping tags and autolinks, preventing any collision or malicious injection.
   - Remote images are disabled by default (`allowExternalImages: false`) to prevent any metadata leakage or IP geolocation.
   - No linear regular expressions vulnerable to ReDoS are tolerated in the parser.
-- **UI Robustness (`ChatView.tsx`)**:
+- **UI Robustness (`ChatView.tsx`) & ADR 16 Visual Expiration**:
   - Strict EID normalization (`normalizeChatTarget`) when filtering active conversations.
   - Silent handling of read-receipt acknowledgement errors (`.catch(() => {})`).
+  - Per ADR 16, expired messages (`expiry_timestamp > 0 && expiry_timestamp <= nowMs`) MUST remain stored in SQLite until evicted by `ensure_capacity`, and render in muted greyish styling with `⏳` and retention tooltip (never `auto-purge`). `ui/src/ChatView.tsx` is the single canonical UI source (resolved by `dtnpm-web-core/ui` via `@dtnpm/mod-chat-ui` and importing shared primitives via `@dtnpm/web-core-ui/*`).
 
 ---
 
@@ -54,5 +55,7 @@ Provide the complete fullstack DTN instant messaging application module (`WebMod
 - `cargo clippy --offline --workspace --lib --bins -- -D warnings -D clippy::unwrap_used -D clippy::panic`
 - `cargo test --offline --all-features`
 - `cd ui && pnpm test:e2e` (and `cd ../dtnpm-web-core/ui && pnpm build && pnpm test:e2e` when updating shared UI views)
+- `python3 ./scripts/check-adr-invariants.py .`
+- `python3 ./scripts/check-parity.py`
 - `./scripts/check-security.sh --strict`
 - `./scripts/check-coverage.sh --summary-only`

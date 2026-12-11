@@ -1,7 +1,7 @@
 import { h } from 'preact';
 import { useState, useEffect, useRef } from 'preact/hooks';
-import { renderMarkdown, escapeHtml } from './utils/markdown';
-import { SecurityBadge } from './SecurityBadge';
+import { renderMarkdown, escapeHtml } from '@dtnpm/web-core-ui/utils/markdown';
+import { SecurityBadge } from '@dtnpm/web-core-ui/components/SecurityBadge';
 
 export interface ChatMessage {
   id: string;
@@ -65,23 +65,63 @@ interface ChatViewProps {
   onUnreadTotalChange?: (total: number) => void;
 }
 
-// Format short timestamp: "14:32" for today, or "Nov 4, 14:32"
+// Format short UTC timestamp: "14:32 UTC" for today, or "Nov 4 14:32 UTC"
 function formatMessageTime(isoStr: string | number): string {
   try {
     const d = typeof isoStr === 'number' ? new Date(isoStr) : new Date(isoStr);
     if (isNaN(d.getTime())) return '';
     const now = new Date();
     const isToday =
-      d.getDate() === now.getDate() &&
-      d.getMonth() === now.getMonth() &&
-      d.getFullYear() === now.getFullYear();
+      d.getUTCDate() === now.getUTCDate() &&
+      d.getUTCMonth() === now.getUTCMonth() &&
+      d.getUTCFullYear() === now.getUTCFullYear();
 
-    const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const timeStr = `${d.toISOString().slice(11, 16)} UTC`;
     if (isToday) return timeStr;
-    return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${timeStr}`;
+    return `${d.toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', day: 'numeric' })} ${timeStr}`;
   } catch {
     return '';
   }
+}
+
+function isMessageExpired(expiryTimestamp: number | undefined, nowMs: number): boolean {
+  return (
+    typeof expiryTimestamp === 'number' &&
+    Number.isFinite(expiryTimestamp) &&
+    expiryTimestamp > 0 &&
+    expiryTimestamp <= nowMs
+  );
+}
+
+function formatExpiryTooltip(expiryTimestamp: number): string {
+  if (Number.isFinite(expiryTimestamp)) {
+    const d = new Date(expiryTimestamp);
+    if (!Number.isNaN(d.getTime())) {
+      const utc = d.toISOString().replace('T', ' ').slice(0, 19);
+      return `Lifetime expired on ${utc} UTC — retained under station storage quota`;
+    }
+  }
+  return 'Lifetime expired — retained under station storage quota';
+}
+
+function getMessageBubbleClasses(isOutbound: boolean, isExpired: boolean): string {
+  if (isExpired) {
+    return isOutbound
+      ? 'bg-slate-600/85 dark:bg-slate-700 text-slate-50 dark:text-slate-200 border border-dashed border-slate-500 dark:border-slate-500 rounded-br-none'
+      : 'bg-slate-100 dark:bg-slate-800/60 text-slate-600 dark:text-slate-300 border border-dashed border-slate-300 dark:border-slate-600 rounded-bl-none';
+  }
+  return isOutbound
+    ? 'bg-emerald-600 text-white dark:bg-emerald-700 rounded-br-none'
+    : 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-bl-none';
+}
+
+function getMessageFooterClasses(isOutbound: boolean, isExpired: boolean): string {
+  if (isExpired) {
+    return isOutbound
+      ? 'text-slate-200 dark:text-slate-300'
+      : 'text-slate-500 dark:text-slate-400';
+  }
+  return isOutbound ? 'text-emerald-100' : 'text-slate-400';
 }
 
 // Safely escape HTML characters
@@ -660,54 +700,54 @@ export function ChatView({
                     </p>
                   </div>
                 ) : (
-                  messages.map((m) => {
-                    const isOutbound = m.direction === 'outbound';
+                  (() => {
                     const nowMs = Date.now();
-                    const isExpired =
-                      m.expiry_timestamp &&
-                      m.expiry_timestamp > 0 &&
-                      m.expiry_timestamp <= nowMs;
+                    return messages.map((m) => {
+                      const isOutbound = m.direction === 'outbound';
+                      const isExpired = isMessageExpired(m.expiry_timestamp, nowMs);
+                      const expiryTooltip = isExpired
+                        ? formatExpiryTooltip(m.expiry_timestamp!)
+                        : undefined;
 
-                    return (
-                      <div
-                        key={m.id}
-                        class={`flex flex-col ${isOutbound ? 'items-end' : 'items-start'}`}
-                      >
+                      return (
                         <div
-                          class={`max-w-[80%] sm:max-w-[70%] rounded-2xl px-4 py-2.5 shadow-sm text-sm ${
-                            isExpired ? 'opacity-70 border-dashed border-amber-500/50 ' : ''
-                          }${
-                            isOutbound
-                              ? 'bg-emerald-600 text-white dark:bg-emerald-700 rounded-br-none'
-                              : 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-bl-none'
-                          }`}
+                          key={m.id}
+                          class={`flex flex-col ${isOutbound ? 'items-end' : 'items-start'}`}
                         >
-                          {/* Markdown message body */}
                           <div
-                            class="prose prose-sm dark:prose-invert break-words"
-                            dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }}
-                          />
-
-                          {/* Footer: timestamp, expiry & delivery status */}
-                          <div
-                            class={`mt-1 flex items-center justify-end space-x-1 text-[10px] ${
-                              isOutbound ? 'text-emerald-100' : 'text-slate-400'
-                            }`}
+                            data-expired={isExpired ? 'true' : 'false'}
+                            class={`max-w-[80%] sm:max-w-[70%] rounded-2xl px-4 py-2.5 shadow-sm text-sm ${getMessageBubbleClasses(
+                              isOutbound,
+                              isExpired
+                            )}`}
                           >
-                            <SecurityBadge status={m.auth_status} compact={true} className="mr-0.5" />
-                            {m.is_sticky && (
-                              <span title="Pinned/sticky: protected against quota eviction">📌</span>
-                            )}
-                            {isExpired && (
-                              <span
-                                class="cursor-help"
-                                title={`Lifetime expired on ${new Date(
-                                  m.expiry_timestamp!
-                                ).toLocaleString()} — retained under station storage quota`}
-                              >
-                                ⏳
-                              </span>
-                            )}
+                            {/* Markdown message body */}
+                            <div
+                              class="prose prose-sm dark:prose-invert break-words"
+                              dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }}
+                            />
+
+                            {/* Footer: timestamp, expiry & delivery status */}
+                            <div
+                              class={`mt-1 flex items-center justify-end space-x-1 text-[10px] ${getMessageFooterClasses(
+                                isOutbound,
+                                isExpired
+                              )}`}
+                            >
+                              <SecurityBadge status={m.auth_status} compact={true} className="mr-0.5" />
+                              {m.is_sticky && (
+                                <span title="Pinned/sticky: protected against quota eviction">📌</span>
+                              )}
+                              {isExpired && expiryTooltip && (
+                                <span
+                                  role="img"
+                                  aria-label={expiryTooltip}
+                                  class="cursor-help"
+                                  title={expiryTooltip}
+                                >
+                                  ⏳
+                                </span>
+                              )}
                             <span>{formatMessageTime(m.created_at)}</span>
                             {isOutbound && (
                               <span
@@ -736,7 +776,8 @@ export function ChatView({
                         </div>
                       </div>
                     );
-                  })
+                  });
+                  })()
                 )}
                 <div ref={messagesEndRef} />
               </div>
@@ -851,7 +892,7 @@ export function ChatView({
                       );
                     })()}
                     <span class="text-[11px] text-slate-400 hidden sm:inline">
-                      Default 1h · Messages expire and auto-purge after this delay
+                      Default 1h · Transit lifetime (retained locally under storage quota)
                     </span>
                   </div>
                 </div>
