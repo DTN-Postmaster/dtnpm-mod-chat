@@ -262,7 +262,7 @@ test.describe('Interactive Chat Service & Messenger', () => {
     await page.locator('header nav button', { hasText: 'Chat' }).click();
 
     // Click + New Chat button
-    await page.locator('button', { hasText: '+ New Chat' }).click();
+    await page.locator('button', { hasText: 'New Chat' }).first().click();
 
     // Modal should be visible
     await expect(page.locator('h3', { hasText: 'Start New Chat' })).toBeVisible();
@@ -321,7 +321,7 @@ test.describe('Interactive Chat Service & Messenger', () => {
     });
 
     await page.locator('header nav button', { hasText: 'Chat' }).click();
-    await page.locator('button', { hasText: '+ New Chat' }).click();
+    await page.locator('button', { hasText: 'New Chat' }).first().click();
 
     const input = page.locator('input[placeholder*="F4JXQ"]');
     await input.fill('dtn://f4jxq-9/chat');

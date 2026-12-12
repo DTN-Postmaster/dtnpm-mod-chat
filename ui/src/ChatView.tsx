@@ -2,6 +2,7 @@ import { h } from 'preact';
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { renderMarkdown, escapeHtml } from '@dtnpm/web-core-ui/utils/markdown';
 import { SecurityBadge } from '@dtnpm/web-core-ui/components/SecurityBadge';
+import { Icon } from '@dtnpm/web-core-ui/components/Icon';
 
 export interface ChatMessage {
   id: string;
@@ -520,7 +521,7 @@ export function ChatView({
       <div class="mb-4 flex items-center justify-between">
         <div>
           <h1 class="text-2xl font-bold tracking-tight text-slate-900 dark:text-white flex items-center space-x-2">
-            <span>💬</span>
+            <Icon name="message-square" size={20} className="text-slate-500 dark:text-slate-400" />
             <span>Interactive Chat</span>
           </h1>
           <p class="text-sm text-slate-500 dark:text-slate-400">
@@ -535,8 +536,8 @@ export function ChatView({
           onClick={() => setShowNewChatModal(true)}
           class="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-lg text-sm font-medium bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm transition-colors"
         >
-          <span>✏️</span>
-          <span>+ New Chat</span>
+          <Icon name="square-pen" size={14} />
+          <span>New Chat</span>
         </button>
       </div>
 
@@ -552,7 +553,7 @@ export function ChatView({
           <div class="p-3.5 border-b border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800">
             <div class="relative">
               <span class="absolute inset-y-0 left-0 pl-3 flex items-center text-slate-400 text-sm">
-                🔍
+                <Icon name="search" size={14} className="text-slate-400" />
               </span>
               <input
                 type="text"
@@ -569,7 +570,7 @@ export function ChatView({
           <div class="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-700/50">
             {filteredConversations.length === 0 ? (
               <div class="p-8 text-center text-slate-400">
-                <span class="text-3xl block mb-2">📭</span>
+                <span class="flex justify-center mb-2"><Icon name="inbox" size={28} className="text-slate-300 dark:text-slate-600" /></span>
                 <p class="text-sm font-medium text-slate-600 dark:text-slate-300">
                   No conversations yet
                 </p>
@@ -609,7 +610,7 @@ export function ChatView({
 
                       <p class="text-xs text-slate-500 dark:text-slate-400 truncate flex items-center space-x-1">
                         <span class="opacity-70">
-                          {c.last_direction === 'outbound' ? '📤' : '📥'}
+                          <Icon name={c.last_direction === 'outbound' ? 'arrow-up-right' : 'arrow-down-left'} size={13} className="text-slate-400" />
                         </span>
                         <span class="truncate">{c.last_message || '(No message)'}</span>
                       </p>
@@ -669,7 +670,7 @@ export function ChatView({
                     aria-label="Reload thread"
                     class="p-2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg transition"
                   >
-                    🔄
+                    <Icon name="refresh-cw" size={14} />
                   </button>
                 </div>
               </div>
@@ -692,7 +693,7 @@ export function ChatView({
                   </div>
                 ) : messages.length === 0 ? (
                   <div class="flex flex-col items-center justify-center h-full text-slate-400 text-center">
-                    <span class="text-4xl mb-2">💬</span>
+                    <span class="mb-2"><Icon name="message-square" size={32} className="text-slate-300 dark:text-slate-600" /></span>
                     <p class="font-medium text-slate-600 dark:text-slate-300">No messages yet</p>
                     <p class="text-xs text-slate-400 mt-1 max-w-sm">
                       Type your message below and press Enter to transmit to{' '}
@@ -736,7 +737,7 @@ export function ChatView({
                             >
                               <SecurityBadge status={m.auth_status} compact={true} className="mr-0.5" />
                               {m.is_sticky && (
-                                <span title="Pinned/sticky: protected against quota eviction">📌</span>
+                                <span title="Pinned/sticky: protected against quota eviction" class="inline-flex"><Icon name="pin" size={12} /></span>
                               )}
                               {isExpired && expiryTooltip && (
                                 <span
@@ -745,7 +746,7 @@ export function ChatView({
                                   class="cursor-help"
                                   title={expiryTooltip}
                                 >
-                                  ⏳
+                                  <Icon name="clock" size={12} />
                                 </span>
                               )}
                             <span>{formatMessageTime(m.created_at)}</span>
@@ -755,21 +756,23 @@ export function ChatView({
                                   m.delivery_status
                                     ? `RFC 9171 status: ${m.delivery_status}${m.delivery_reason !== undefined ? ` (reason ${m.delivery_reason})` : ''}`
                                     : m.status === 'queued'
-                                    ? '⏳ Queued in local BPA Outbox (awaiting contact window or active session)'
-                                    : '📤 Sent'
+                                    ? 'Queued in local BPA Outbox (awaiting contact window or active session)'
+                                    : 'Sent'
                                 }
                               >
-                                {m.delivery_status === 'delivered'
-                                  ? '✓✓'
-                                  : m.delivery_status === 'forwarded'
-                                  ? '↗'
-                                  : m.delivery_status === 'received'
-                                  ? '✓'
-                                  : m.delivery_status === 'deleted'
-                                  ? '✕'
-                                  : m.status === 'queued'
-                                  ? '⏳'
-                                  : '📤'}
+                                {m.delivery_status === 'delivered' ? (
+                                  <Icon name="check-check" size={12} />
+                                ) : m.delivery_status === 'forwarded' ? (
+                                  <Icon name="arrow-up-right" size={12} />
+                                ) : m.delivery_status === 'received' ? (
+                                  <Icon name="check" size={12} />
+                                ) : m.delivery_status === 'deleted' ? (
+                                  <Icon name="x" size={12} />
+                                ) : m.status === 'queued' ? (
+                                  <Icon name="clock" size={12} />
+                                ) : (
+                                  <Icon name="send" size={12} />
+                                )}
                               </span>
                             )}
                           </div>
@@ -811,7 +814,7 @@ export function ChatView({
                     disabled={sending || !inputText.trim()}
                     class="h-[48px] px-4 rounded-xl font-medium text-sm bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white flex items-center justify-center space-x-1.5 shadow-sm transition"
                   >
-                    <span>{sending ? '⏳' : '📤'}</span>
+                    <Icon name={sending ? 'loader-2' : 'send'} size={14} className={sending ? 'animate-spin' : ''} />
                     <span class="hidden sm:inline">Send</span>
                   </button>
                 </form>
@@ -820,7 +823,7 @@ export function ChatView({
                 <div class="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-700/60 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div class="flex items-center space-x-2">
                     <label class="flex items-center space-x-1 font-medium text-slate-600 dark:text-slate-300">
-                      <span>⏱️</span>
+                      <Icon name="timer" size={14} className="text-slate-400" />
                       <span>Lifetime:</span>
                     </label>
                     <div class="flex items-center space-x-1.5">
@@ -882,7 +885,7 @@ export function ChatView({
                               : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800'
                           }`}
                         >
-                          <span>🧭</span>
+                          <Icon name="compass" size={14} className="text-slate-400" />
                           <span>
                             {activeRoutingCount > 0
                               ? `Routing Options (${activeRoutingCount})`
@@ -975,7 +978,7 @@ export function ChatView({
             /* Empty State when no conversation selected */
             <div class="flex-1 flex flex-col items-center justify-center p-8 text-center bg-slate-50/50 dark:bg-slate-850">
               <div class="w-16 h-16 rounded-2xl bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 flex items-center justify-center text-3xl shadow-sm mb-4">
-                💬
+                <Icon name="message-square" size={28} />
               </div>
               <h3 class="text-lg font-bold text-slate-800 dark:text-white">
                 DTN Chat
@@ -1005,7 +1008,7 @@ export function ChatView({
           <div class="bg-white dark:bg-slate-800 rounded-2xl shadow-xl max-w-md w-full border border-slate-200 dark:border-slate-700 overflow-hidden">
             <div class="px-5 py-4 border-b border-slate-100 dark:border-slate-700 flex items-center justify-between">
               <h3 id="new-chat-title" class="font-bold text-slate-900 dark:text-white flex items-center space-x-2">
-                <span aria-hidden="true">✏️</span>
+                <Icon name="square-pen" size={18} className="text-slate-500 dark:text-slate-400" />
                 <span>Start New Chat</span>
               </h3>
               <button
@@ -1013,7 +1016,7 @@ export function ChatView({
                 aria-label="Close modal"
                 class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none"
               >
-                ✕
+                <Icon name="x" size={16} />
               </button>
             </div>
 
