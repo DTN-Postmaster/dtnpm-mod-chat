@@ -593,7 +593,7 @@ export function ChatView({
                     }`}
                   >
                     {/* Station Avatar Icon */}
-                    <div class="w-10 h-10 rounded-full flex-shrink-0 flex items-center justify-center font-bold text-xs bg-gradient-to-tr from-emerald-600 to-teal-500 text-white shadow-sm font-mono">
+                    <div class="w-10 h-10 rounded-full flex-shrink-0 flex items-center justify-center font-bold text-xs bg-emerald-600 text-white shadow-sm font-mono">
                       {c.peer.replace(/^dtn:\/\//, '').substring(0, 2).toUpperCase()}
                     </div>
 
@@ -648,7 +648,7 @@ export function ChatView({
                     ←
                   </button>
 
-                  <div class="w-9 h-9 rounded-full flex items-center justify-center font-bold text-xs bg-gradient-to-tr from-emerald-600 to-teal-500 text-white font-mono">
+                  <div class="w-9 h-9 rounded-full flex items-center justify-center font-bold text-xs bg-emerald-600 text-white font-mono">
                     {selectedPeer.replace(/^dtn:\/\//, '').substring(0, 2).toUpperCase()}
                   </div>
 
@@ -978,7 +978,7 @@ export function ChatView({
                 💬
               </div>
               <h3 class="text-lg font-bold text-slate-800 dark:text-white">
-                Hardy Chat Messenger
+                DTN Chat
               </h3>
               <p class="text-sm text-slate-500 dark:text-slate-400 mt-1 max-w-md">
                 Select a conversation thread from the left or start a new direct chat with an amateur radio correspondent.
