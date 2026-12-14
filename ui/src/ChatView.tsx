@@ -1022,7 +1022,7 @@ export function ChatView({
 
             <div class="p-5 space-y-4">
               <div>
-                <label for="new-chat-input" class="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
+                <label for="new-chat-input" class="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                   Correspondent Callsign or EID
                 </label>
                 <input
