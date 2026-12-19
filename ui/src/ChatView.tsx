@@ -1,6 +1,6 @@
 import { h } from 'preact';
 import { useState, useEffect, useRef } from 'preact/hooks';
-import { renderMarkdown, escapeHtml } from '@dtnpm/web-core-ui/utils/markdown';
+import { renderMarkdown } from '@dtnpm/web-core-ui/utils/markdown';
 import { SecurityBadge } from '@dtnpm/web-core-ui/components/SecurityBadge';
 import { Icon } from '@dtnpm/web-core-ui/components/Icon';
 
@@ -58,12 +58,55 @@ export function normalizeChatTarget(input: string): string {
   }
 }
 
-interface ChatViewProps {
+export type SseStatus = 'connected' | 'disconnected' | 'connecting';
+
+export interface ChatViewProps {
   stationCallsign?: string;
   stationNodeId?: string;
   peerSuggestions?: string[];
   lastReceivedChatMessage?: ChatMessage | null;
   onUnreadTotalChange?: (total: number) => void;
+  /** Live SSE stream state from the host shell (preferred when provided). */
+  sseStatus?: SseStatus;
+  /** Explicit boolean override indicating whether SSE is connected. */
+  sseConnected?: boolean;
+}
+
+const FALLBACK_POLL_INTERVAL_MS = 4_000;
+const MAX_EXPIRY_TIMEOUT_MS = 2_147_483_647;
+const EXPIRY_TIMER_BUFFER_MS = 50;
+
+function resolveSseConnected(sseConnected?: boolean, sseStatus?: SseStatus): boolean {
+  if (typeof sseConnected === 'boolean') return sseConnected;
+  if (sseStatus !== undefined) return sseStatus === 'connected';
+  return true;
+}
+
+function isNearBottom(el: HTMLElement | null): boolean {
+  if (!el) return true;
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= 100;
+}
+
+function messagesEqual(a: ChatMessage[], b: ChatMessage[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.status !== y.status ||
+      x.is_read !== y.is_read ||
+      x.is_sticky !== y.is_sticky ||
+      x.content !== y.content ||
+      x.auth_status !== y.auth_status ||
+      x.expiry_timestamp !== y.expiry_timestamp ||
+      x.delivery_status !== y.delivery_status ||
+      x.delivery_updated_at !== y.delivery_updated_at
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Format short UTC timestamp: "14:32 UTC" for today, or "Nov 4 14:32 UTC"
@@ -125,14 +168,19 @@ function getMessageFooterClasses(isOutbound: boolean, isExpired: boolean): strin
   return isOutbound ? 'text-emerald-100' : 'text-slate-400';
 }
 
-// Safely escape HTML characters
 export function ChatView({
   stationCallsign,
   stationNodeId = 'dtn://station/',
   peerSuggestions = [],
   lastReceivedChatMessage,
   onUnreadTotalChange,
+  sseStatus,
+  sseConnected,
 }: ChatViewProps) {
+  const isSseConnected = resolveSseConnected(sseConnected, sseStatus);
+  const isExplicitlyDisconnected =
+    sseConnected === false || (sseConnected === undefined && sseStatus === 'disconnected');
+
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [selectedPeer, setSelectedPeer] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -149,42 +197,47 @@ export function ChatView({
   const [showNewChatModal, setShowNewChatModal] = useState(false);
   const [newChatInput, setNewChatInput] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [expiryTick, setExpiryTick] = useState(0);
 
+  const mountedRef = useRef(true);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const activePeerRef = useRef<string | null>(null);
   const messagesEpochRef = useRef(0);
+  const initialLoadAbortRef = useRef<AbortController | null>(null);
+  const messagesFetchAbortRef = useRef<AbortController | null>(null);
   const pollAbortRef = useRef<AbortController | null>(null);
+  const hasBeenDisconnectedRef = useRef(false);
   const recentlySentRef = useRef<Map<string, number>>(new Map());
   const scrollModeRef = useRef<'none' | 'auto' | 'smooth'>('auto');
+  const onUnreadTotalChangeRef = useRef(onUnreadTotalChange);
+  onUnreadTotalChangeRef.current = onUnreadTotalChange;
 
-  const isNearBottom = (el: HTMLElement | null): boolean => {
-    if (!el) return true;
-    return el.scrollHeight - el.scrollTop - el.clientHeight <= 100;
-  };
-
-  const messagesEqual = (a: ChatMessage[], b: ChatMessage[]): boolean => {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) {
-      const x = a[i];
-      const y = b[i];
-      if (
-        x.id !== y.id ||
-        x.status !== y.status ||
-        x.is_read !== y.is_read ||
-        x.is_sticky !== y.is_sticky ||
-        x.content !== y.content ||
-        x.auth_status !== y.auth_status ||
-        x.expiry_timestamp !== y.expiry_timestamp ||
-        x.delivery_status !== y.delivery_status ||
-        x.delivery_updated_at !== y.delivery_updated_at
-      ) {
-        return false;
-      }
+  const abortPendingPoll = () => {
+    if (pollAbortRef.current) {
+      pollAbortRef.current.abort();
+      pollAbortRef.current = null;
     }
-    return true;
   };
+
+  const abortMessagesFetch = () => {
+    if (messagesFetchAbortRef.current) {
+      messagesFetchAbortRef.current.abort();
+      messagesFetchAbortRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      initialLoadAbortRef.current?.abort();
+      initialLoadAbortRef.current = null;
+      abortMessagesFetch();
+      abortPendingPoll();
+    };
+  }, []);
 
   const reconcileMessages = (prev: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] => {
     const now = Date.now();
@@ -223,27 +276,28 @@ export function ChatView({
   };
 
   // Fetch all conversation summaries
-  const fetchConversations = async (keepSelection?: string) => {
+  const fetchConversations = async (keepSelection?: string, signal?: AbortSignal) => {
     try {
-      const res = await fetch('/api/chat/v1/conversations');
+      const res = await fetch('/api/chat/v1/conversations', signal ? { signal } : undefined);
+      if (!mountedRef.current || signal?.aborted) return;
       if (res.ok) {
         const data = await res.json();
+        if (!mountedRef.current || signal?.aborted) return;
         if (Array.isArray(data)) {
           setConversations(data);
 
           // Update total unread
           const totalUnread = data.reduce((acc, c) => acc + (c.unread_count || 0), 0);
-          if (onUnreadTotalChange) {
-            onUnreadTotalChange(totalUnread);
-          }
+          onUnreadTotalChangeRef.current?.(totalUnread);
 
           // Auto-select first conversation if none selected and on desktop
-          if (!keepSelection && !selectedPeer && data.length > 0 && window.innerWidth >= 768) {
+          if (!keepSelection && !activePeerRef.current && data.length > 0 && window.innerWidth >= 768) {
             selectConversation(data[0].peer);
           }
         }
       }
     } catch (e: any) {
+      if (e?.name === 'AbortError' || signal?.aborted || !mountedRef.current) return;
       console.error('Failed to load chat conversations', e);
     }
   };
@@ -251,14 +305,25 @@ export function ChatView({
   // Fetch message history for a peer
   const fetchMessages = async (peer: string) => {
     const reqEpoch = ++messagesEpochRef.current;
-    pollAbortRef.current?.abort();
+    abortPendingPoll();
+    abortMessagesFetch();
+    const controller = new AbortController();
+    messagesFetchAbortRef.current = controller;
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/chat/v1/messages?peer=${encodeURIComponent(peer)}`);
+      const res = await fetch(`/api/chat/v1/messages?peer=${encodeURIComponent(peer)}`, {
+        signal: controller.signal,
+      });
+      if (!mountedRef.current || controller.signal.aborted) return;
       if (res.ok) {
         const data = await res.json();
-        if (reqEpoch !== messagesEpochRef.current || activePeerRef.current !== peer) {
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          reqEpoch !== messagesEpochRef.current ||
+          activePeerRef.current !== peer
+        ) {
           return;
         }
         if (Array.isArray(data)) {
@@ -277,14 +342,19 @@ export function ChatView({
           prev.map((c) => (c.peer === peer ? { ...c, unread_count: 0 } : c))
         );
       } else {
-        const errJson = await res.json();
+        const errJson = await res.json().catch(() => ({}));
         throw new Error(errJson.error || `HTTP ${res.status}`);
       }
     } catch (e: any) {
-      if (e?.name === 'AbortError') return;
+      if (e?.name === 'AbortError' || controller.signal.aborted || !mountedRef.current) return;
       setError(e.message || 'Failed to load conversation history');
     } finally {
-      setLoading(false);
+      if (messagesFetchAbortRef.current === controller) {
+        messagesFetchAbortRef.current = null;
+        if (mountedRef.current) {
+          setLoading(false);
+        }
+      }
     }
   };
 
@@ -292,7 +362,7 @@ export function ChatView({
   const selectConversation = (peer: string) => {
     activePeerRef.current = peer;
     messagesEpochRef.current += 1;
-    pollAbortRef.current?.abort();
+    abortPendingPoll();
     scrollModeRef.current = 'auto';
     setSelectedPeer(peer);
     fetchMessages(peer);
@@ -300,21 +370,31 @@ export function ChatView({
 
   // Initial load
   useEffect(() => {
-    fetchConversations();
+    const controller = new AbortController();
+    initialLoadAbortRef.current = controller;
+    fetchConversations(undefined, controller.signal);
+    return () => {
+      controller.abort();
+      if (initialLoadAbortRef.current === controller) {
+        initialLoadAbortRef.current = null;
+      }
+    };
   }, []);
 
   // Handle incoming live SSE chat messages
   useEffect(() => {
     if (!lastReceivedChatMessage) return;
     const msg = lastReceivedChatMessage;
+    const currentPeer = activePeerRef.current;
+    const controller = new AbortController();
 
     // Refresh conversation list to get updated snippets & counts
-    fetchConversations(selectedPeer || undefined);
+    fetchConversations(currentPeer || undefined, controller.signal);
 
     // If belongs to currently opened conversation, append dynamically
-    const normSelected = selectedPeer ? normalizeChatTarget(selectedPeer) : '';
+    const normSelected = currentPeer ? normalizeChatTarget(currentPeer) : '';
     if (
-      selectedPeer &&
+      currentPeer &&
       (normalizeChatTarget(msg.conversation_peer || '') === normSelected ||
         normalizeChatTarget(msg.sender_eid) === normSelected)
     ) {
@@ -334,43 +414,117 @@ export function ChatView({
         fetch('/api/chat/v1/read', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ peer: selectedPeer }),
+          body: JSON.stringify({ peer: currentPeer }),
         }).catch(() => {});
       }
     }
-  }, [lastReceivedChatMessage]);
-
-  // Periodic background sync for message expirations and active thread update
-  useEffect(() => {
-    const timer = setInterval(() => {
-      fetchConversations(selectedPeer || undefined);
-      if (selectedPeer) {
-        const reqEpoch = messagesEpochRef.current;
-        const reqPeer = selectedPeer;
-        pollAbortRef.current?.abort();
-        const controller = new AbortController();
-        pollAbortRef.current = controller;
-
-        fetch(`/api/chat/v1/messages?peer=${encodeURIComponent(reqPeer)}`, {
-          signal: controller.signal,
-        })
-          .then((res) => (res.ok ? res.json() : null))
-          .then((data: ChatMessage[] | null) => {
-            if (!Array.isArray(data)) return;
-            if (reqEpoch !== messagesEpochRef.current || activePeerRef.current !== reqPeer) {
-              return;
-            }
-            setMessages((prev) => reconcileMessages(prev, data));
-          })
-          .catch(() => {});
-      }
-    }, 4000);
 
     return () => {
-      clearInterval(timer);
-      pollAbortRef.current?.abort();
+      controller.abort();
     };
-  }, [selectedPeer]);
+  }, [lastReceivedChatMessage]);
+
+  // Local zero-network timer to re-render when the earliest visible message expires (ADR 16)
+  useEffect(() => {
+    const now = Date.now();
+    let nextExpiryMs: number | null = null;
+    for (const m of messages) {
+      if (
+        typeof m.expiry_timestamp === 'number' &&
+        Number.isFinite(m.expiry_timestamp) &&
+        m.expiry_timestamp > now
+      ) {
+        if (nextExpiryMs === null || m.expiry_timestamp < nextExpiryMs) {
+          nextExpiryMs = m.expiry_timestamp;
+        }
+      }
+    }
+    if (nextExpiryMs === null) return;
+
+    const delay = Math.min(
+      Math.max(nextExpiryMs - now, 0) + EXPIRY_TIMER_BUFFER_MS,
+      MAX_EXPIRY_TIMEOUT_MS
+    );
+    const timer = window.setTimeout(() => {
+      setExpiryTick((t) => t + 1);
+    }, delay);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [messages, expiryTick]);
+
+  // Track explicit SSE disconnections so reconnect triggers a one-shot catch-up sync
+  useEffect(() => {
+    if (isExplicitlyDisconnected) {
+      hasBeenDisconnectedRef.current = true;
+    }
+  }, [isExplicitlyDisconnected]);
+
+  // Fallback periodic sync ONLY when SSE is disconnected/unavailable (ADR 0012).
+  // While SSE is connected, updates rely purely on real-time `chat_message` events.
+  useEffect(() => {
+    const runFallbackSync = async () => {
+      if (!mountedRef.current || pollAbortRef.current !== null) return;
+      const controller = new AbortController();
+      pollAbortRef.current = controller;
+
+      const reqPeer = activePeerRef.current;
+      const reqEpoch = messagesEpochRef.current;
+
+      try {
+        const tasks: Promise<unknown>[] = [
+          fetchConversations(reqPeer || undefined, controller.signal),
+        ];
+
+        if (reqPeer) {
+          tasks.push(
+            fetch(`/api/chat/v1/messages?peer=${encodeURIComponent(reqPeer)}`, {
+              signal: controller.signal,
+            })
+              .then((res) => (res.ok ? res.json() : null))
+              .then((data: ChatMessage[] | null) => {
+                if (!mountedRef.current || controller.signal.aborted || !Array.isArray(data)) {
+                  return;
+                }
+                if (reqEpoch !== messagesEpochRef.current || activePeerRef.current !== reqPeer) {
+                  return;
+                }
+                setMessages((prev) => reconcileMessages(prev, data));
+              })
+              .catch(() => {})
+          );
+        }
+
+        await Promise.allSettled(tasks);
+      } finally {
+        if (pollAbortRef.current === controller) {
+          pollAbortRef.current = null;
+        }
+      }
+    };
+
+    if (isSseConnected) {
+      abortPendingPoll();
+      if (hasBeenDisconnectedRef.current) {
+        hasBeenDisconnectedRef.current = false;
+        void runFallbackSync();
+      }
+      return () => {
+        abortPendingPoll();
+      };
+    }
+
+    const timer = window.setInterval(() => {
+      hasBeenDisconnectedRef.current = true;
+      void runFallbackSync();
+    }, FALLBACK_POLL_INTERVAL_MS);
+
+    return () => {
+      window.clearInterval(timer);
+      abortPendingPoll();
+    };
+  }, [isSseConnected]);
 
   // Scroll to bottom only when explicitly requested (initial load, send, or near-bottom new message)
   useEffect(() => {
@@ -400,7 +554,7 @@ export function ChatView({
     setSending(true);
     setError(null);
     messagesEpochRef.current += 1;
-    pollAbortRef.current?.abort();
+    abortPendingPoll();
 
     try {
       const lifetimeSecs = parseInt(lifetime, 10);
@@ -454,15 +608,17 @@ export function ChatView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
+      if (!mountedRef.current) return;
 
       if (!res.ok) {
-        const errData = await res.json();
+        const errData = await res.json().catch(() => ({}));
         throw new Error(errData.error || `Failed to send: HTTP ${res.status}`);
       }
 
       const sentMsg: ChatMessage = await res.json();
+      if (!mountedRef.current) return;
       messagesEpochRef.current += 1;
-      pollAbortRef.current?.abort();
+      abortPendingPoll();
       recentlySentRef.current.set(sentMsg.id, Date.now() + 10_000);
       scrollModeRef.current = 'smooth';
       setMessages((prev) => (prev.some((m) => m.id === sentMsg.id) ? prev : [...prev, sentMsg]));
@@ -474,9 +630,12 @@ export function ChatView({
       // Focus back to input
       inputRef.current?.focus();
     } catch (err: any) {
+      if (!mountedRef.current) return;
       setError(err.message || 'Failed to dispatch chat message');
     } finally {
-      setSending(false);
+      if (mountedRef.current) {
+        setSending(false);
+      }
     }
   };
 
@@ -500,7 +659,9 @@ export function ChatView({
       console.error('Failed to create persistent conversation', e);
     }
 
-    selectConversation(target);
+    if (mountedRef.current) {
+      selectConversation(target);
+    }
   };
 
   // Filter conversations
@@ -642,7 +803,14 @@ export function ChatView({
                 <div class="flex items-center space-x-3">
                   {/* Back button for mobile */}
                   <button
-                    onClick={() => setSelectedPeer(null)}
+                    onClick={() => {
+                      activePeerRef.current = null;
+                      messagesEpochRef.current += 1;
+                      abortPendingPoll();
+                      abortMessagesFetch();
+                      setLoading(false);
+                      setSelectedPeer(null);
+                    }}
                     aria-label="Back to conversations"
                     class="md:hidden p-1.5 text-slate-500 hover:text-slate-800 dark:hover:text-white rounded-lg"
                   >
