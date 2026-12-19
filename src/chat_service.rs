@@ -57,6 +57,11 @@ impl ChatService {
                 "ChatService: dropping delivered bundle due to strict policy without valid BPSec signature"
             );
             return Ok(());
+        } else if policy == VerifyPolicy::Warn && auth_status != AuthStatus::Valid {
+            warn!(
+                auth_status = ?auth_status,
+                "ChatService: accepting delivered bundle under warn policy without valid BPSec signature"
+            );
         }
 
         let bundle = &parsed.bundle;
@@ -313,21 +318,228 @@ mod tests {
         assert_eq!(convs[0].total_messages, 1);
     }
 
-    #[tokio::test]
-    async fn warn_and_ignore_policies_accept_unsigned_bundles() {
-        for policy in [VerifyPolicy::Warn, VerifyPolicy::Ignore] {
-            let keystore = Arc::new(DirectionalKeyStore::empty());
-            keystore.set_policy(policy).unwrap();
-            let (service, storage) = make_chat_service(keystore);
-            let unsigned =
-                build_chat_bundle("dtn://f4jxq/chat", "dtn://stata/chat", "opt-in", 3600);
-            service
-                .handle_delivered_bundle(Bytes::from(unsigned))
-                .await
-                .unwrap();
-            let convs = storage.list_conversations().unwrap();
-            assert_eq!(convs.len(), 1, "policy {policy:?} should accept unsigned");
+    #[derive(Clone, Debug)]
+    struct CapturedWarn {
+        auth_status: Option<String>,
+        message: Option<String>,
+    }
+
+    struct WarnFieldVisitor {
+        auth_status: Option<String>,
+        message: Option<String>,
+    }
+
+    impl tracing::field::Visit for WarnFieldVisitor {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            match field.name() {
+                "auth_status" => self.auth_status = Some(value.to_string()),
+                "message" => self.message = Some(value.to_string()),
+                _ => {}
+            }
         }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            match field.name() {
+                "auth_status" => self.auth_status = Some(format!("{value:?}")),
+                "message" => self.message = Some(format!("{value:?}")),
+                _ => {}
+            }
+        }
+    }
+
+    struct WarnCaptureSubscriber {
+        warns: Arc<std::sync::Mutex<Vec<CapturedWarn>>>,
+    }
+
+    impl WarnCaptureSubscriber {
+        fn new() -> (Self, Arc<std::sync::Mutex<Vec<CapturedWarn>>>) {
+            let warns = Arc::new(std::sync::Mutex::new(Vec::new()));
+            (
+                Self {
+                    warns: Arc::clone(&warns),
+                },
+                warns,
+            )
+        }
+    }
+
+    impl tracing::Subscriber for WarnCaptureSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() != tracing::Level::WARN {
+                return;
+            }
+            let mut visitor = WarnFieldVisitor {
+                auth_status: None,
+                message: None,
+            };
+            event.record(&mut visitor);
+            if let Ok(mut guard) = self.warns.lock() {
+                guard.push(CapturedWarn {
+                    auth_status: visitor.auth_status,
+                    message: visitor.message,
+                });
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    fn sign_test_bundle(raw: &[u8], secret: &[u8]) -> Vec<u8> {
+        let parsed = parse(Bytes::from(raw.to_vec())).unwrap();
+        let key = KeyEntry {
+            id: "test-key".into(),
+            direction: Direction::Outbound,
+            pattern: "dtn://stata/*".into(),
+            label: None,
+            secret: secret.to_vec(),
+            created_at: "now".into(),
+        };
+        sign_bundle_with_key(&parsed.bundle, raw, &key, None).unwrap()
+    }
+
+    async fn deliver_capturing_warns(service: &ChatService, raw: Vec<u8>) -> Vec<CapturedWarn> {
+        use tracing::instrument::WithSubscriber;
+
+        let (subscriber, warns) = WarnCaptureSubscriber::new();
+        service
+            .handle_delivered_bundle(Bytes::from(raw))
+            .with_subscriber(subscriber)
+            .await
+            .unwrap();
+        warns.lock().unwrap().clone()
+    }
+
+    fn assert_single_warn(warns: &[CapturedWarn], expected_status: &str) {
+        assert_eq!(
+            warns.len(),
+            1,
+            "expected 1 warn for {expected_status}: {warns:?}"
+        );
+        assert_eq!(warns[0].auth_status.as_deref(), Some(expected_status));
+        assert!(
+            warns[0]
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("warn policy")),
+            "expected warn message to mention warn policy: {:?}",
+            warns[0].message
+        );
+    }
+
+    #[tokio::test]
+    async fn warn_policy_logs_and_accepts_unverified_while_ignore_stays_silent() {
+        let valid_secret = b"chat_inbound_secret_key_32_bytes".to_vec();
+        let wrong_secret = b"wrong_secret_key_32_bytes_123456".to_vec();
+
+        // 1. VerifyPolicy::Warn emits a warn! for every non-Valid bundle while still accepting it,
+        //    and emits no warn! for Valid bundles.
+        let warn_keystore = Arc::new(DirectionalKeyStore::empty());
+        warn_keystore.set_policy(VerifyPolicy::Warn).unwrap();
+        warn_keystore
+            .add_key(
+                Direction::Inbound,
+                "dtn://f4jxq/*".to_string(),
+                valid_secret.clone(),
+                None,
+            )
+            .unwrap();
+        let (warn_service, warn_storage) = make_chat_service(warn_keystore);
+
+        // Unsigned
+        let unsigned = build_chat_bundle("dtn://f4jxq/chat", "dtn://stata/chat", "unsigned", 3600);
+        assert_single_warn(
+            &deliver_capturing_warns(&warn_service, unsigned).await,
+            "Unsigned",
+        );
+
+        // MissingKey
+        let unknown_raw =
+            build_chat_bundle("dtn://unknown/chat", "dtn://stata/chat", "missing", 3600);
+        let missing_signed = sign_test_bundle(&unknown_raw, &valid_secret);
+        assert_single_warn(
+            &deliver_capturing_warns(&warn_service, missing_signed).await,
+            "MissingKey",
+        );
+
+        // Invalid signature
+        let invalid_raw =
+            build_chat_bundle("dtn://f4jxq/chat", "dtn://stata/chat", "invalid", 3600);
+        let invalid_signed = sign_test_bundle(&invalid_raw, &wrong_secret);
+        assert_single_warn(
+            &deliver_capturing_warns(&warn_service, invalid_signed).await,
+            "Invalid",
+        );
+
+        // Valid signature stays silent
+        let valid_raw = build_chat_bundle("dtn://f4jxq/chat", "dtn://stata/chat", "valid", 3600);
+        let valid_signed = sign_test_bundle(&valid_raw, &valid_secret);
+        let warns = deliver_capturing_warns(&warn_service, valid_signed).await;
+        assert!(warns.is_empty(), "expected no warn for valid: {warns:?}");
+
+        let f4jxq_msgs = warn_storage
+            .get_conversation_messages("dtn://f4jxq/chat")
+            .unwrap();
+        assert_eq!(f4jxq_msgs.len(), 3);
+        let statuses: Vec<&str> = f4jxq_msgs.iter().map(|m| m.auth_status.as_str()).collect();
+        assert_eq!(statuses, vec!["unsigned", "invalid", "valid"]);
+
+        let unknown_msgs = warn_storage
+            .get_conversation_messages("dtn://unknown/chat")
+            .unwrap();
+        assert_eq!(unknown_msgs.len(), 1);
+        assert_eq!(unknown_msgs[0].auth_status, "missing_key");
+
+        // 2. VerifyPolicy::Ignore accepts unverified bundles silently without emitting warn!.
+        let ignore_keystore = Arc::new(DirectionalKeyStore::empty());
+        ignore_keystore.set_policy(VerifyPolicy::Ignore).unwrap();
+        ignore_keystore
+            .add_key(
+                Direction::Inbound,
+                "dtn://f4jxq/*".to_string(),
+                valid_secret,
+                None,
+            )
+            .unwrap();
+        let (ignore_service, ignore_storage) = make_chat_service(ignore_keystore);
+
+        let ignore_unsigned =
+            build_chat_bundle("dtn://f4jxq/chat", "dtn://stata/chat", "ignored", 3600);
+        let warns = deliver_capturing_warns(&ignore_service, ignore_unsigned).await;
+        assert!(
+            warns.is_empty(),
+            "VerifyPolicy::Ignore must stay silent for unsigned: {warns:?}"
+        );
+
+        let ignore_invalid_raw = build_chat_bundle(
+            "dtn://f4jxq/chat",
+            "dtn://stata/chat",
+            "ignored-invalid",
+            3600,
+        );
+        let ignore_invalid = sign_test_bundle(&ignore_invalid_raw, &wrong_secret);
+        let warns = deliver_capturing_warns(&ignore_service, ignore_invalid).await;
+        assert!(
+            warns.is_empty(),
+            "VerifyPolicy::Ignore must stay silent for invalid signature: {warns:?}"
+        );
+
+        let convs = ignore_storage.list_conversations().unwrap();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].total_messages, 2);
     }
 
     #[tokio::test]
