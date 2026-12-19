@@ -66,7 +66,7 @@ fn internal_error<E: std::fmt::Display>(err: E) -> (StatusCode, Json<serde_json:
     )
 }
 
-/// GET /api/v1/chat/conversations - Returns list of all conversation threads.
+/// GET /api/chat/v1/conversations - Returns list of all conversation threads.
 pub async fn list_conversations(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<ConversationSummary>>, (StatusCode, Json<serde_json::Value>)> {
@@ -77,7 +77,7 @@ pub async fn list_conversations(
     Ok(Json(convs))
 }
 
-/// POST /api/v1/chat/conversations - Explicitly creates and persists a new conversation thread.
+/// POST /api/chat/v1/conversations - Explicitly creates and persists a new conversation thread.
 pub async fn create_conversation(
     State(state): State<AppState>,
     Json(payload): Json<CreateConversationRequest>,
@@ -96,7 +96,7 @@ pub async fn create_conversation(
     }
 }
 
-/// GET /api/v1/chat/conversations/{peer} - Returns all messages for a given peer conversation.
+/// GET /api/chat/v1/conversations/{peer} - Returns all messages for a given peer conversation.
 pub async fn get_conversation_messages(
     State(state): State<AppState>,
     Path(peer): Path<String>,
@@ -108,7 +108,7 @@ pub async fn get_conversation_messages(
     Ok(Json(messages))
 }
 
-/// GET /api/v1/chat/messages?peer=... - Query-based message retrieval.
+/// GET /api/chat/v1/messages?peer=... - Query-based message retrieval.
 pub async fn get_conversation_messages_query(
     State(state): State<AppState>,
     Query(query): Query<PeerQuery>,
@@ -265,7 +265,7 @@ async fn do_send_chat_message(
     (StatusCode::CREATED, Json(message)).into_response()
 }
 
-/// POST /api/v1/chat/conversations/{peer} - Sends a new chat message to a peer.
+/// POST /api/chat/v1/conversations/{peer} - Sends a new chat message to a peer.
 pub async fn send_chat_message(
     State(state): State<AppState>,
     Path(peer): Path<String>,
@@ -280,7 +280,7 @@ pub async fn send_chat_message(
     do_send_chat_message(state, &peer, &payload.content, payload.lifetime, routing).await
 }
 
-/// POST /api/v1/chat/messages - Sends a new chat message using JSON body peer & content.
+/// POST /api/chat/v1/messages - Sends a new chat message using JSON body peer & content.
 pub async fn send_chat_message_body(
     State(state): State<AppState>,
     Json(payload): Json<SendChatMessageRequest>,
@@ -295,7 +295,7 @@ pub async fn send_chat_message_body(
     do_send_chat_message(state, peer, &payload.content, payload.lifetime, routing).await
 }
 
-/// POST /api/v1/chat/conversations/{peer}/read - Marks inbound messages in a conversation as read.
+/// POST /api/chat/v1/conversations/{peer}/read - Marks inbound messages in a conversation as read.
 pub async fn mark_conversation_read(
     State(state): State<AppState>,
     Path(peer): Path<String>,
@@ -310,7 +310,7 @@ pub async fn mark_conversation_read(
     }
 }
 
-/// POST /api/v1/chat/read - Marks inbound messages in a conversation as read via JSON body.
+/// POST /api/chat/v1/read - Marks inbound messages in a conversation as read via JSON body.
 pub async fn mark_conversation_read_body(
     State(state): State<AppState>,
     Json(payload): Json<MarkReadRequest>,
@@ -325,7 +325,7 @@ pub async fn mark_conversation_read_body(
     }
 }
 
-/// POST /api/v1/chat/messages/{id}/sticky - Toggles sticky retention for a chat message.
+/// POST /api/chat/v1/messages/{id}/sticky - Toggles sticky retention for a chat message.
 pub async fn toggle_chat_sticky(
     State(state): State<AppState>,
     Path(id): Path<String>,
