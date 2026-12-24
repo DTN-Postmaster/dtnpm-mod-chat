@@ -3,6 +3,7 @@ import { useState, useEffect, useRef } from 'preact/hooks';
 import { renderMarkdown } from '@dtnpm/web-core-ui/utils/markdown';
 import { SecurityBadge } from '@dtnpm/web-core-ui/components/SecurityBadge';
 import { Icon } from '@dtnpm/web-core-ui/components/Icon';
+import { BundleInspectorModal } from '@dtnpm/web-core-ui/components/BundleInspectorModal';
 
 export interface ChatMessage {
   id: string;
@@ -198,6 +199,7 @@ export function ChatView({
   const [newChatInput, setNewChatInput] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [expiryTick, setExpiryTick] = useState(0);
+  const [inspectBundleId, setInspectBundleId] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
@@ -918,6 +920,16 @@ export function ChatView({
                                 </span>
                               )}
                             <span>{formatMessageTime(m.created_at)}</span>
+                            <button
+                              type="button"
+                              data-testid="inspect-chat-bundle-btn"
+                              onClick={() => setInspectBundleId(m.id)}
+                              title="Inspect BPv7 bundle"
+                              aria-label="Inspect BPv7 bundle"
+                              class="inline-flex items-center opacity-60 hover:opacity-100 transition-opacity p-0.5 rounded"
+                            >
+                              <Icon name="search" size={11} />
+                            </button>
                             {isOutbound && (
                               <span
                                 title={
@@ -1258,6 +1270,12 @@ export function ChatView({
           </div>
         </div>
       )}
+
+      {/* Shared Bundle Inspector Modal */}
+      <BundleInspectorModal
+        bundleId={inspectBundleId}
+        onClose={() => setInspectBundleId(null)}
+      />
     </div>
   );
 }

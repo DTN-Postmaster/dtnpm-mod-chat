@@ -126,6 +126,15 @@ impl ChatService {
         if let Err(e) = self.chat_manager.insert_message(&msg) {
             warn!("Failed to store inbound chat message {}: {}", bundle_id, e);
         } else {
+            if let Err(retain_err) =
+                self.chat_manager
+                    .retain_raw_bundle(&bundle_id, &parsed.data, expiry_timestamp)
+            {
+                warn!(
+                    bundle_id = %bundle_id,
+                    "ChatService: failed to retain raw bundle: {retain_err}"
+                );
+            }
             info!(
                 "Stored new inbound chat message from {} (id: {})",
                 source_eid, bundle_id

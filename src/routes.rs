@@ -242,7 +242,7 @@ async fn do_send_chat_message(
     );
 
     // Inject into BPA sink
-    if let Err(e) = state.injector.inject(bundle_bytes).await {
+    if let Err(e) = state.injector.inject(bundle_bytes.clone()).await {
         error!("Failed to dispatch chat bundle to BPA: {e}");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -256,6 +256,15 @@ async fn do_send_chat_message(
 
     if let Err(e) = state.internal_storage.insert_message(&message) {
         error!("Failed to store outbound chat message: {e}");
+    } else if let Err(retain_err) = state.internal_storage.retain_raw_bundle(
+        &bundle_id,
+        &bundle_bytes,
+        message.expiry_timestamp,
+    ) {
+        tracing::warn!(
+            bundle_id = %bundle_id,
+            "Failed to retain outbound chat raw bundle: {retain_err}"
+        );
     }
 
     state
