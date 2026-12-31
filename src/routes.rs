@@ -15,6 +15,9 @@ use tracing::{error, info};
 use crate::chat_manager::{ChatMessage, ConversationSummary, normalize_chat_target};
 use dtnpm_web_core::ModuleContext as AppState;
 
+/// Maximum accepted outbound chat message content size in bytes (64 KiB).
+pub const MAX_CHAT_CONTENT_BYTES: usize = 64 * 1024;
+
 /// Request payload for sending a chat message.
 #[derive(Debug, Deserialize)]
 pub struct SendChatMessageRequest {
@@ -133,6 +136,18 @@ async fn do_send_chat_message(
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "Message content cannot be empty" })),
+        )
+            .into_response();
+    }
+    if content.len() > MAX_CHAT_CONTENT_BYTES {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "Message content exceeds maximum size of {} bytes",
+                    MAX_CHAT_CONTENT_BYTES
+                )
+            })),
         )
             .into_response();
     }
@@ -407,5 +422,43 @@ mod tests {
             )
             .await;
         assert_eq!(bad_resp.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_send_chat_rejects_oversized_content() {
+        let srv = TestServerBuilder::new()
+            .node_id("dtn://stata/")
+            .callsign("STATA")
+            .with_module(Arc::new(crate::ChatModule::new()))
+            .build()
+            .await
+            .expect("TestServerBuilder should build with ChatModule");
+
+        let oversized = "a".repeat(super::MAX_CHAT_CONTENT_BYTES + 1);
+        let resp = srv
+            .post_json(
+                "/api/chat/v1/messages",
+                json!({
+                    "peer": "dtn://statb/chat",
+                    "content": oversized
+                }),
+            )
+            .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(srv.mock_bpa.sent_bundles().is_empty());
+
+        // Exact limit succeeds
+        let at_limit = "a".repeat(super::MAX_CHAT_CONTENT_BYTES);
+        let ok_resp = srv
+            .post_json(
+                "/api/chat/v1/messages",
+                json!({
+                    "peer": "dtn://statb/chat",
+                    "content": at_limit
+                }),
+            )
+            .await;
+        assert_eq!(ok_resp.status(), axum::http::StatusCode::CREATED);
+        assert_eq!(srv.mock_bpa.sent_bundles().len(), 1);
     }
 }

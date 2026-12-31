@@ -19,6 +19,9 @@ use dtnpm_core::internal_storage::status_notify_to_parts;
 use dtnpm_core::security::{AuthStatus, DirectionalKeyStore, VerifyPolicy, verify_parsed_bundle};
 use dtnpm_core::service_tracker::ServiceTracker;
 
+/// Default maximum accepted inbound chat bundle size in bytes (256 KiB).
+pub const MAX_CHAT_BUNDLE_BYTES: u64 = 256 * 1024;
+
 /// Permanent DTN BPv7 service for text messaging and chat conversations.
 #[derive(Clone)]
 pub struct ChatService {
@@ -26,6 +29,7 @@ pub struct ChatService {
     service_tracker: ServiceTracker,
     keystore: Arc<DirectionalKeyStore>,
     sink: Arc<OnceCell<Box<dyn ServiceSink>>>,
+    max_bundle_bytes: u64,
 }
 
 impl ChatService {
@@ -40,10 +44,32 @@ impl ChatService {
             service_tracker,
             keystore,
             sink: Arc::new(OnceCell::new()),
+            max_bundle_bytes: MAX_CHAT_BUNDLE_BYTES,
         }
     }
 
+    /// Configures the maximum accepted inbound bundle size in bytes before buffering.
+    #[must_use]
+    pub fn with_max_bundle_bytes(mut self, max_bundle_bytes: u64) -> Self {
+        self.max_bundle_bytes = max_bundle_bytes;
+        self
+    }
+
+    /// Returns the configured maximum accepted inbound bundle size in bytes.
+    #[must_use]
+    pub fn max_bundle_bytes(&self) -> u64 {
+        self.max_bundle_bytes
+    }
+
     async fn handle_delivered_bundle(&self, data: Bytes) -> ServiceResult<()> {
+        if (data.len() as u64) > self.max_bundle_bytes {
+            warn!(
+                total_len = data.len(),
+                max_bundle_bytes = self.max_bundle_bytes,
+                "ChatService: dropping delivered bundle exceeding chat size limit"
+            );
+            return Ok(());
+        }
         let Ok(parsed) = parse(data) else {
             debug!("ChatService: failed to parse delivered bundle");
             return Ok(());
@@ -205,6 +231,15 @@ impl Service for ChatService {
         stream: &mut dyn Receiver<Segment>,
     ) -> ServiceResult<()> {
         debug!("ChatService on_deliver called for bundle_id={bundle_id:?}, len={total_len}");
+        if total_len > self.max_bundle_bytes {
+            warn!(
+                bundle_id = ?bundle_id,
+                total_len,
+                max_bundle_bytes = self.max_bundle_bytes,
+                "ChatService: dropping incoming bundle before buffering because total_len exceeds chat limit"
+            );
+            return Ok(());
+        }
         let data = buffer_stream(stream, total_len).await?;
         self.handle_delivered_bundle(data).await
     }
@@ -639,5 +674,63 @@ mod tests {
             }
             other => panic!("unexpected service event: {other:?}"),
         }
+    }
+
+    struct TrackingRejectStream {
+        recv_called: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Receiver<Segment> for TrackingRejectStream {
+        async fn recv(&mut self) -> core::result::Result<Segment, hardy_bpa::stream::RecvError> {
+            self.recv_called
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(hardy_bpa::stream::RecvError)
+        }
+    }
+
+    #[tokio::test]
+    async fn on_deliver_rejects_oversized_bundle_before_buffering_stream() {
+        let keystore = Arc::new(DirectionalKeyStore::empty());
+        let (service, storage) = make_chat_service(keystore);
+        let recv_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut stream = TrackingRejectStream {
+            recv_called: recv_called.clone(),
+        };
+        let raw = build_chat_bundle("dtn://f4jxq/chat", "dtn://stata/chat", "hi", 3600);
+        let parsed = parse(Bytes::from(raw)).unwrap();
+
+        let res = service
+            .on_deliver(
+                &parsed.bundle.primary.id,
+                OffsetDateTime::now_utc(),
+                MAX_CHAT_BUNDLE_BYTES + 1,
+                &mut stream,
+            )
+            .await;
+
+        assert!(res.is_ok(), "oversized bundle should be dropped cleanly");
+        assert!(
+            !recv_called.load(std::sync::atomic::Ordering::SeqCst),
+            "buffer_stream must not pull segments when total_len exceeds chat limit"
+        );
+        assert!(storage.list_conversations().unwrap().is_empty());
+
+        // Custom tighter limit configured on ChatService is also enforced pre-buffering
+        let custom_service = service.with_max_bundle_bytes(1024);
+        assert_eq!(custom_service.max_bundle_bytes(), 1024);
+        let res_custom = custom_service
+            .on_deliver(
+                &parsed.bundle.primary.id,
+                OffsetDateTime::now_utc(),
+                1025,
+                &mut stream,
+            )
+            .await;
+        assert!(res_custom.is_ok());
+        assert!(
+            !recv_called.load(std::sync::atomic::Ordering::SeqCst),
+            "buffer_stream must not pull segments when total_len exceeds custom chat limit"
+        );
     }
 }
