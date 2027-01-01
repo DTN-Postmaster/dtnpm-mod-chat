@@ -15,6 +15,9 @@ use tracing::{error, info};
 use crate::chat_manager::{ChatMessage, ConversationSummary, normalize_chat_target};
 use dtnpm_web_core::ModuleContext as AppState;
 
+/// Maximum accepted outbound chat message content size in bytes (64 KiB).
+pub const MAX_CHAT_CONTENT_BYTES: usize = 64 * 1024;
+
 /// Request payload for sending a chat message.
 #[derive(Debug, Deserialize)]
 pub struct SendChatMessageRequest {
@@ -58,11 +61,12 @@ pub struct MarkReadRequest {
     pub peer: String,
 }
 
-/// Helper to convert anyhow errors into Axum 500 responses.
+/// Helper to convert internal errors into sanitized Axum 500 responses.
 fn internal_error<E: std::fmt::Display>(err: E) -> (StatusCode, Json<serde_json::Value>) {
+    error!(error = %err, "Chat API internal error");
     (
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({ "error": err.to_string() })),
+        Json(json!({ "error": "Internal server error" })),
     )
 }
 
@@ -136,6 +140,18 @@ async fn do_send_chat_message(
         )
             .into_response();
     }
+    if content.len() > MAX_CHAT_CONTENT_BYTES {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "Message content exceeds maximum size of {} bytes",
+                    MAX_CHAT_CONTENT_BYTES
+                )
+            })),
+        )
+            .into_response();
+    }
     if peer.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -161,10 +177,7 @@ async fn do_send_chat_message(
     let sender_eid: Eid = match sender_str.parse() {
         Ok(e) => e,
         Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("Invalid sender EID '{sender_str}': {err}") })),
-            )
+            return internal_error(format!("Invalid sender EID '{sender_str}': {err}"))
                 .into_response();
         }
     };
@@ -197,36 +210,28 @@ async fn do_send_chat_message(
     let (bundle, binbundle) = match builder.build(CreationTimestamp::now()) {
         Ok(res) => res,
         Err(e) => {
-            error!("Failed to build chat bundle: {e}");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("Failed to build chat bundle: {e}") })),
-            )
-                .into_response();
+            return internal_error(format!("Failed to build chat bundle: {e}")).into_response();
         }
     };
 
     let dest_str = recipient_eid.to_string();
-    let (binbundle_vec, auth_status) =
-        if let Some(key) = state.keystore.find_outbound_key(&dest_str) {
-            tracing::info!(
-                "Signing chat message with BPSec BIB key pattern '{}'",
-                key.pattern
-            );
-            match dtnpm_core::security::sign_bundle_with_key(&bundle, &binbundle, &key, None) {
-                Ok(bytes) => (bytes, "valid".to_string()),
-                Err(e) => {
-                    error!("Failed to sign chat bundle with BPSec key: {e}");
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "error": format!("Failed to sign chat message: {e}") })),
-                    )
-                        .into_response();
-                }
+    let (binbundle_vec, auth_status) = if let Some(key) =
+        state.keystore.find_outbound_key(&dest_str)
+    {
+        tracing::info!(
+            "Signing chat message with BPSec BIB key pattern '{}'",
+            key.pattern
+        );
+        match dtnpm_core::security::sign_bundle_with_key(&bundle, &binbundle, &key, None) {
+            Ok(bytes) => (bytes, "valid".to_string()),
+            Err(e) => {
+                return internal_error(format!("Failed to sign chat bundle with BPSec key: {e}"))
+                    .into_response();
             }
-        } else {
-            (binbundle.into_vec(), "unsigned".to_string())
-        };
+        }
+    } else {
+        (binbundle.into_vec(), "unsigned".to_string())
+    };
 
     let bundle_id = bundle.primary.id.to_key();
     let bundle_bytes = Bytes::from(binbundle_vec);
@@ -243,11 +248,7 @@ async fn do_send_chat_message(
 
     // Inject into BPA sink
     if let Err(e) = state.injector.inject(bundle_bytes.clone()).await {
-        error!("Failed to dispatch chat bundle to BPA: {e}");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Failed to dispatch chat bundle: {e}") })),
-        )
+        return internal_error(format!("Failed to dispatch chat bundle to BPA: {e}"))
             .into_response();
     }
 
@@ -407,5 +408,88 @@ mod tests {
             )
             .await;
         assert_eq!(bad_resp.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_send_chat_rejects_oversized_content() {
+        let srv = TestServerBuilder::new()
+            .node_id("dtn://stata/")
+            .callsign("STATA")
+            .with_module(Arc::new(crate::ChatModule::new()))
+            .build()
+            .await
+            .expect("TestServerBuilder should build with ChatModule");
+
+        let oversized = "a".repeat(super::MAX_CHAT_CONTENT_BYTES + 1);
+        let resp = srv
+            .post_json(
+                "/api/chat/v1/messages",
+                json!({
+                    "peer": "dtn://statb/chat",
+                    "content": oversized
+                }),
+            )
+            .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(srv.mock_bpa.sent_bundles().is_empty());
+
+        // Exact limit succeeds
+        let at_limit = "a".repeat(super::MAX_CHAT_CONTENT_BYTES);
+        let ok_resp = srv
+            .post_json(
+                "/api/chat/v1/messages",
+                json!({
+                    "peer": "dtn://statb/chat",
+                    "content": at_limit
+                }),
+            )
+            .await;
+        assert_eq!(ok_resp.status(), axum::http::StatusCode::CREATED);
+        assert_eq!(srv.mock_bpa.sent_bundles().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_internal_error_does_not_leak_details() {
+        // 1. Direct helper test with sentinel "sqlite_secret_table"
+        let (status, axum::Json(body)) =
+            super::internal_error("query failed on sqlite_secret_table");
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        let serialized = body.to_string();
+        assert!(
+            !serialized.contains("sqlite_secret_table"),
+            "HTTP 500 body leaked internal error details: {serialized}"
+        );
+        assert_eq!(body, json!({ "error": "Internal server error" }));
+
+        // 2. End-to-end HTTP 500 when SQLite schema is broken
+        let srv = TestServerBuilder::new()
+            .node_id("dtn://stata/")
+            .callsign("STATA")
+            .with_module(Arc::new(crate::ChatModule::new()))
+            .build()
+            .await
+            .expect("TestServerBuilder should build with ChatModule");
+
+        {
+            let conn_arc = srv.ctx.internal_storage.connection();
+            let conn = conn_arc.lock().unwrap();
+            conn.execute_batch("DROP TABLE chat_conversations; DROP TABLE chat_messages;")
+                .unwrap();
+        }
+
+        let resp = srv.get("/api/chat/v1/conversations").await;
+        assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        let resp_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let resp_text = String::from_utf8_lossy(&resp_bytes);
+        assert!(
+            !resp_text.contains("chat_conversations")
+                && !resp_text.contains("chat_messages")
+                && !resp_text.contains("no such table"),
+            "HTTP 500 leaked SQLite table details: {resp_text}"
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&resp_bytes).unwrap();
+        assert_eq!(parsed, json!({ "error": "Internal server error" }));
     }
 }
